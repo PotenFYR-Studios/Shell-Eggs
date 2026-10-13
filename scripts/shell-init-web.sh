@@ -82,12 +82,12 @@ init_gotty() {
         if [ -n "${arch}" ]; then
             local url="https://github.com/sorenisanerd/gotty/releases/download/v1.5.0/gotty_v1.5.0_linux_${arch}.tar.gz"
             mkdir -p "${SERVER_DIR}/bin"
-            if curl -fsSL --max-time 90 "${url}" -o /tmp/gotty.tgz 2>/dev/null \
-               || wget -qT 90 "${url}" -O /tmp/gotty.tgz 2>/dev/null; then
-                tar -xzf /tmp/gotty.tgz -C "${SERVER_DIR}/bin" gotty 2>/dev/null && chmod +x "${SERVER_DIR}/bin/gotty" && bin="${SERVER_DIR}/bin/gotty"
+            if curl -fsSL --max-time 90 "${url}" -o "$(_pf_scratch_dir)/gotty.tgz" 2>/dev/null \
+               || wget -qT 90 "${url}" -O "$(_pf_scratch_dir)/gotty.tgz" 2>/dev/null; then
+                tar -xzf "$(_pf_scratch_dir)/gotty.tgz" -C "${SERVER_DIR}/bin" gotty 2>/dev/null && chmod +x "${SERVER_DIR}/bin/gotty" && bin="${SERVER_DIR}/bin/gotty"
                 export PATH="${SERVER_DIR}/bin:${PATH}"
             fi
-            rm -f /tmp/gotty.tgz
+            rm -f "$(_pf_scratch_dir)/gotty.tgz"
         fi
     fi
     [ -n "${bin}" ] || { fail "gotty unavailable (static download failed)"; return 1; }

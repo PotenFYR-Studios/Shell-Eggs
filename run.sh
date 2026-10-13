@@ -13,6 +13,104 @@ SHELL_EGGS_VERSION="${SHELL_EGGS_VERSION:-1.0.0}"
 export SCRIPTS_DIR="${SCRIPTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts}"
 SERVER_DIR="${SERVER_DIR:-$PWD}"
 cd "${SERVER_DIR}" || exit 1
+# --- Startup variable rules (shared with run.sh / entrypoint.sh) -------------
+# The panel stores what the user typed. Booleans are checked by the egg against
+# "boolean" (which also allows true/false/yes/no), enums and numbers are not
+# checked at all. Every value is normalized here, once, so the rest of the
+# launcher only ever compares against 1/0 and known enum words. An invalid
+# value is never silently treated as "off": it is reported and the documented
+# default is used instead.
+_pf_lc() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'
+}
+_pf_bad() {
+    printf '[PotenFYR][!] %s\n' "$*" >&2
+}
+
+normalize_flag() { # normalize_flag NAME DEFAULT   (DEFAULT is 1 or 0)
+    local v
+    eval "v=\${$1-}"
+    v="$(_pf_lc "${v}")"
+    case "${v}" in
+        1|true|yes|on|enabled)   v=1 ;;
+        0|false|no|off|disabled) v=0 ;;
+        "")                      v="$2" ;;
+        *) _pf_bad "$1='${v}' is not a boolean (use 1 or 0) - using $2."; v="$2" ;;
+    esac
+    export "$1=${v}"
+}
+
+normalize_enum() { # normalize_enum NAME DEFAULT ALLOWED...
+    local name="$1" def="$2" v a
+    shift 2
+    eval "v=\${${name}-}"
+    v="$(_pf_lc "${v}")"
+    [ -n "${v}" ] || { export "${name}=${def}"; return 0; }
+    for a in "$@"; do
+        [ "${v}" = "${a}" ] && { export "${name}=${v}"; return 0; }
+    done
+    _pf_bad "${name}='${v}' is not one of: $* - using ${def}."
+    export "${name}=${def}"
+}
+
+normalize_int() { # normalize_int NAME DEFAULT MIN MAX
+    local name="$1" def="$2" min="$3" max="$4" v
+    eval "v=\${${name}-}"
+    v="$(_pf_lc "${v}")"
+    case "${v}" in
+        "") v="${def}" ;;
+        *[!0-9]*) _pf_bad "${name}='${v}' is not a number - using ${def}."; v="${def}" ;;
+        *)
+            if [ $((10#${v})) -lt "${min}" ] || [ $((10#${v})) -gt "${max}" ]; then
+                _pf_bad "${name}=${v} is outside ${min}-${max} - using ${def}."
+                v="${def}"
+            else
+                v=$((10#${v}))
+            fi
+            ;;
+    esac
+    export "${name}=${v}"
+}
+
+normalize_settings() {
+    local pair
+    for pair in SHELL_SHOW_CREDENTIALS:1 AUTO_GENERATE_CREDENTIALS:1 SHELL_REVERSE_TLS:0 \
+                GIT_ARCHIVE_ON_UPDATE:1 GIT_PRESERVE_ENV:1 GIT_AUTO_UPDATE:1 AUTO_UPDATE_EGG:1; do
+        normalize_flag "${pair%%:*}" "${pair#*:}"
+    done
+    normalize_enum CLI_THEME sh sh classic
+    normalize_enum PANEL_STOP_WATCHER auto auto 0 1 false true off on no yes disabled enabled
+    normalize_enum CLI_BANNER_GRADIENT auto auto aurora candy citrus forest sunset ocean none
+    # sshd takes yes/no verbatim into sshd_config, so anything else would break it
+    normalize_enum SHELL_SSH_PASSWORD_AUTH yes yes no
+    normalize_int SHELL_REVERSE_PORT 4444 1 65535
+    normalize_int SHELL_MOSH_UDP_START 60000 1024 65000
+    normalize_int GIT_POLL_SECONDS 300 30 86400
+}
+
+# Scratch space lives in the server directory, never /tmp. Leftovers from
+# killed runs are swept at the next boot (see entrypoint.sh).
+_pf_scratch_dir() {
+    local d="${POTENFYR_SCRATCH:-${SERVER_DIR:-$PWD}/.scratch}"
+    mkdir -p "$d" 2>/dev/null || true
+    printf '%s' "$d"
+}
+
+_pf_prune_archives() { # keep the 5 newest git-sync snapshots
+    local adir="${SERVER_DIR:-$PWD}/archive/git-sync" f
+    [ -d "${adir}" ] || return 0
+    ls -1t "${adir}"/files-*.tar.gz 2>/dev/null | tail -n +6 \
+        | while IFS= read -r f; do rm -f "${f}" 2>/dev/null || true; done
+    return 0
+}
+
+export POTENFYR_SCRATCH="${SERVER_DIR}/.scratch"
+if [ "${POTENFYR_SWEPT:-0}" != "1" ]; then
+    rm -rf "${POTENFYR_SCRATCH}" 2>/dev/null || true
+    export POTENFYR_SWEPT=1
+fi
+mkdir -p "${POTENFYR_SCRATCH}" 2>/dev/null || true
+normalize_settings
 mkdir -p "${SERVER_DIR}/logs" "${SERVER_DIR}/payloads" 2>/dev/null || true
 
 # ---------------------------------------------------------------- core + registry
@@ -451,7 +549,7 @@ _pf_sync_snapshot_env() { # _pf_sync_snapshot_env <workspace> <backup-dir>
     rm -rf "$2" 2>/dev/null || true
     mkdir -p "$2" 2>/dev/null || return 0
     ( cd "$1" 2>/dev/null || exit 0
-      find . -type f -name .env -not -path './archive/*' -not -path './.git-sync/*' \
+      find . -type f -name .env -not -path './archive/*' -not -path './.git-sync/*' -not -path './.scratch/*' \
              -not -path './.runtimes/*' -not -path './node_modules/*' 2>/dev/null | sed 's#^\./##'
     ) 2>/dev/null | while IFS= read -r _rel; do
         [ -n "${_rel}" ] || continue
@@ -534,7 +632,7 @@ _pf_sync_auth_header() { # prints curl-style auth header when a token is set
 _pf_sync_git_env() {
     if [ -z "${GIT_CONFIG_GLOBAL:-}" ]; then
         local _cfg
-        _cfg="$(mktemp 2>/dev/null || echo "/tmp/potenfyr-gitconfig.$$")"
+        _cfg="$(mktemp -p "$(_pf_scratch_dir)" 2>/dev/null || echo "$(_pf_scratch_dir)/potenfyr-gitconfig.$$")"
         {
             [ -f "${HOME}/.gitconfig" ] && cat "${HOME}/.gitconfig" 2>/dev/null
             printf '[safe]\n\tdirectory = *\n'
@@ -684,7 +782,7 @@ _pf_sync_quiet() {
 
 _pf_sync_tarball() { # _pf_sync_tarball <url> <kind> <branch> <dest-dir>
     local url="$1" kind="$2" branch="$3" dest="$4" tmp turl
-    tmp=$(mktemp 2>/dev/null) || return 1
+    tmp=$(mktemp -p "$(_pf_scratch_dir)" 2>/dev/null) || return 1
     case "${kind}" in
         github)
             local repo_path="${url#https://github.com/}"
@@ -710,6 +808,7 @@ _pf_sync_tarball() { # _pf_sync_tarball <url> <kind> <branch> <dest-dir>
 
 sync_git_repo() {
     [ -n "${GIT_REPO_URL:-}" ] || return 0
+    _pf_prune_archives
 
     local url kind branch
     { read -r url kind <<< "$(_pf_sync_normalize_url "${GIT_REPO_URL}")"; } || return 0
@@ -794,7 +893,7 @@ sync_git_repo() {
 
     # --- Download fresh tree into a staging dir ------------------------------
     local stage
-    stage=$(mktemp -d 2>/dev/null) || { warn "Git sync: mktemp failed - keeping current files."; return 1; }
+    stage=$(mktemp -d -p "$(_pf_scratch_dir)" 2>/dev/null) || { warn "Git sync: mktemp failed - keeping current files."; return 1; }
     local dl_ok=0
     if command -v git >/dev/null 2>&1; then
         _pf_sync_git_env

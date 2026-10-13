@@ -33,3 +33,6 @@ CLAUDE.md
 
 # SSH host keys (never track these)
 .ssh-host/
+
+# Launcher scratch space (swept on every boot)
+.scratch/
